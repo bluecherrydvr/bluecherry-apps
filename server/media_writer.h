@@ -7,6 +7,10 @@
 
 struct AVFormatContext;
 struct AVStream;
+struct AVFrame;
+struct AVPacket;
+struct SwrContext;
+struct AVAudioFifo;
 
 class media_writer
 {
@@ -35,6 +39,40 @@ protected:
 	/* Consecutive out-of-order adjustments; sustained stalls demote
 	 * from Warning to a one-time Info plus Debug (issue #768). */
 	int dts_stall_streak[2] = {0, 0};
+
+	/* G.711 audio cannot be stream-copied into MP4, so it is decoded and
+	 * re-encoded to AAC (issue #760). Everything is NULL/false unless
+	 * audio_transcode_active. */
+	struct audio_transcode {
+		AVCodecContext *dec = NULL;
+		AVCodecContext *enc = NULL;
+		SwrContext *swr = NULL;
+		AVAudioFifo *fifo = NULL;
+		AVFrame *dec_frame = NULL;
+		AVFrame *enc_frame = NULL;
+		AVPacket *pkt = NULL;
+		int frame_size = 0;
+		/* pts of the next sample to encode, in enc->time_base */
+		int64_t next_pts = AV_NOPTS_VALUE;
+		/* rate limiters for log messages (30 s), see media_writer.cpp */
+		time_t last_gap_warning = 0;
+		time_t last_transcode_warning = 0;
+		time_t last_mux_error = 0;
+	} atc;
+	bool audio_transcode_active = false;
+	bool audio_frames_fed = false;
+	/* True once avformat_write_header() has succeeded */
+	bool header_written = false;
+
+	int audio_transcode_init(const stream_properties::audio_properties &audio);
+	void audio_transcode_free();
+	bool audio_transcode_packet(const stream_packet &pkt);
+	int audio_convert_frame(AVFrame *frame);
+	int audio_drain_decoder();
+	int audio_encode_fifo();
+	int audio_drain_encoder();
+	void audio_transcode_flush();
+	bool mux_encoded_audio_packet(AVPacket *epkt);
 };
 
 class snapshot_writer

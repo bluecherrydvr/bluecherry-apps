@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
+#include <limits.h>
 #include <assert.h>
 #include <string>
 
@@ -27,6 +28,10 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
+#include <libswresample/swresample.h>
+#include <libavutil/audio_fifo.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/samplefmt.h>
 }
 
 /* Consecutive synthesized packets before a dts stall demotes from
@@ -66,6 +71,12 @@ static int64_t mux_frame_increment(AVStream *stream, int stream_index,
 	return frame_increment;
 }
 
+/* Audio codecs that are decoded and re-encoded to AAC for MP4 */
+static bool audio_needs_transcode(enum AVCodecID codec_id)
+{
+	return codec_id == AV_CODEC_ID_PCM_MULAW || codec_id == AV_CODEC_ID_PCM_ALAW;
+}
+
 // Audio stream compatibility validation function
 static bool is_audio_stream_compatible(const stream_properties::audio_properties &audio_props)
 {
@@ -73,26 +84,15 @@ static bool is_audio_stream_compatible(const stream_properties::audio_properties
 	int channels = audio_props.channels;
 	int sample_rate = audio_props.sample_rate;
 	
-	// Enhanced problematic audio detection - discard completely if issues detected
-	if ((codec_id == AV_CODEC_ID_PCM_MULAW || codec_id == AV_CODEC_ID_PCM_ALAW) && channels == 1) {
-		bc_log(Warning, "Discarding problematic audio stream: %s with 1 channel (causes muxer initialization failure)", 
-			avcodec_get_name(codec_id));
+	/* G.711 is not stream-copyable into MP4 (movenc rejects it), so it is
+	 * transcoded to AAC for any channel count and sample rate (issue #760).
+	 * Only reject parameters the transcoder cannot use. */
+	if (audio_needs_transcode(codec_id) && (channels <= 0 || sample_rate <= 0)) {
+		bc_log(Warning, "Discarding audio stream: %s with invalid parameters (%d channels, %d Hz)",
+			avcodec_get_name(codec_id), channels, sample_rate);
 		return false;
 	}
-	
-	// Check for non-standard sample rates for G711 codecs
-	if (codec_id == AV_CODEC_ID_PCM_ALAW && sample_rate != 8000) {
-		bc_log(Warning, "Discarding problematic audio stream: %s with non-standard sample rate %d Hz (expected 8000 Hz)", 
-			avcodec_get_name(codec_id), sample_rate);
-		return false;
-	}
-	
-	if (codec_id == AV_CODEC_ID_PCM_MULAW && sample_rate != 8000) {
-		bc_log(Warning, "Discarding problematic audio stream: %s with non-standard sample rate %d Hz (expected 8000 Hz)", 
-			avcodec_get_name(codec_id), sample_rate);
-		return false;
-	}
-	
+
 	// Check if codec is supported
 	switch (codec_id) {
 		case AV_CODEC_ID_PCM_S16LE:
@@ -143,6 +143,8 @@ bool media_writer::write_packet(const stream_packet &pkt)
 		pkt.type, pkt.dts, pkt.pts, pkt.size);
 
 	if (!stream) return true;
+	if (pkt.type == AVMEDIA_TYPE_AUDIO && audio_transcode_active)
+		return audio_transcode_packet(pkt);
 	av_init_packet(&opkt);
 
 	opkt.flags        = pkt.flags;
@@ -359,8 +361,357 @@ bool media_writer::write_packet(const stream_packet &pkt)
 	return true;
 }
 
+/* Encoder sample format: FLTP when offered, else the first supported one */
+static enum AVSampleFormat audio_pick_sample_fmt(const AVCodec *enc)
+{
+	const enum AVSampleFormat *fmts = NULL;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+	const void *cfg = NULL;
+	if (avcodec_get_supported_config(NULL, enc, AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, &cfg, NULL) >= 0)
+		fmts = static_cast<const enum AVSampleFormat *>(cfg);
+#else
+	fmts = enc->sample_fmts;
+#endif
+	if (!fmts || fmts[0] == AV_SAMPLE_FMT_NONE)
+		return AV_SAMPLE_FMT_FLTP;
+	for (const enum AVSampleFormat *f = fmts; *f != AV_SAMPLE_FMT_NONE; f++)
+		if (*f == AV_SAMPLE_FMT_FLTP)
+			return *f;
+	return fmts[0];
+}
+
+/* Encoder sample rate: the input rate when supported, else the nearest one */
+static int audio_pick_sample_rate(const AVCodec *enc, int rate)
+{
+	const int *rates = NULL;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+	const void *cfg = NULL;
+	if (avcodec_get_supported_config(NULL, enc, AV_CODEC_CONFIG_SAMPLE_RATE, 0, &cfg, NULL) >= 0)
+		rates = static_cast<const int *>(cfg);
+#else
+	rates = enc->supported_samplerates;
+#endif
+	if (!rates || !rates[0])
+		return rate;
+
+	int best = rates[0];
+	for (const int *r = rates; *r; r++) {
+		if (*r == rate)
+			return rate;
+		if (abs(*r - rate) < abs(best - rate))
+			best = *r;
+	}
+	return best;
+}
+
+void media_writer::audio_transcode_free()
+{
+	if (atc.fifo)
+		av_audio_fifo_free(atc.fifo);
+	swr_free(&atc.swr);
+	avcodec_free_context(&atc.dec);
+	avcodec_free_context(&atc.enc);
+	av_frame_free(&atc.dec_frame);
+	av_frame_free(&atc.enc_frame);
+	av_packet_free(&atc.pkt);
+	atc = audio_transcode();
+	audio_transcode_active = false;
+	audio_frames_fed = false;
+}
+
+/* Sets up G.711 decoder -> resampler -> FIFO -> AAC encoder. Must run before
+ * the audio stream is created; on failure everything is freed again and the
+ * caller records video only. */
+int media_writer::audio_transcode_init(const stream_properties::audio_properties &audio)
+{
+	auto fail = [&](int err) {
+		char buf[128];
+		av_strerror(err, buf, sizeof(buf));
+		bc_log(Warning, "Audio transcode initialization failed: %s (%d)", buf, err);
+		audio_transcode_free();
+		return err;
+	};
+	const AVCodec *dec = avcodec_find_decoder(audio.codec_id);
+	const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_AAC);
+	int ret;
+
+	if (!dec)
+		return fail(AVERROR_DECODER_NOT_FOUND);
+	if (!enc)
+		return fail(AVERROR_ENCODER_NOT_FOUND);
+	if (!out_ctx)
+		return fail(AVERROR(EINVAL));
+
+	atc.dec = avcodec_alloc_context3(dec);
+	atc.enc = avcodec_alloc_context3(enc);
+	atc.dec_frame = av_frame_alloc();
+	atc.enc_frame = av_frame_alloc();
+	atc.pkt = av_packet_alloc();
+	if (!atc.dec || !atc.enc || !atc.dec_frame || !atc.enc_frame || !atc.pkt)
+		return fail(AVERROR(ENOMEM));
+
+	audio.apply(atc.dec);
+	if (atc.dec->ch_layout.nb_channels <= 0)
+		av_channel_layout_default(&atc.dec->ch_layout, audio.channels);
+	if ((ret = avcodec_open2(atc.dec, dec, NULL)) < 0)
+		return fail(ret);
+
+	const int channels = atc.dec->ch_layout.nb_channels;
+	atc.enc->sample_fmt = audio_pick_sample_fmt(enc);
+	atc.enc->sample_rate = audio_pick_sample_rate(enc, atc.dec->sample_rate);
+	if ((ret = av_channel_layout_copy(&atc.enc->ch_layout, &atc.dec->ch_layout)) < 0)
+		return fail(ret);
+	atc.enc->time_base = av_make_q(1, atc.enc->sample_rate);
+
+	/* The aac encoder limits a frame to 6144 bits per channel (about
+	 * 48 kbit/s per channel at 8 kHz); stay below that. */
+	int64_t bit_rate = 32000LL * channels;
+	if (bit_rate > 4000LL * atc.enc->sample_rate * channels / 1024)
+		bit_rate = 4000LL * atc.enc->sample_rate * channels / 1024;
+	atc.enc->bit_rate = FFMIN(FFMAX(bit_rate, (int64_t)16000), (int64_t)128000);
+
+	/* Must be set before avcodec_open2() so the encoder emits extradata */
+	if (out_ctx->oformat->flags & AVFMT_GLOBALHEADER)
+		atc.enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+	if ((ret = avcodec_open2(atc.enc, enc, NULL)) < 0)
+		return fail(ret);
+
+	atc.frame_size = atc.enc->frame_size > 0 ? atc.enc->frame_size : 1024;
+	atc.enc_frame->nb_samples = atc.frame_size;
+	atc.enc_frame->format = atc.enc->sample_fmt;
+	atc.enc_frame->sample_rate = atc.enc->sample_rate;
+	if ((ret = av_channel_layout_copy(&atc.enc_frame->ch_layout, &atc.enc->ch_layout)) < 0 ||
+	    (ret = av_frame_get_buffer(atc.enc_frame, 0)) < 0)
+		return fail(ret);
+
+	if ((ret = swr_alloc_set_opts2(&atc.swr, &atc.enc->ch_layout, atc.enc->sample_fmt,
+				       atc.enc->sample_rate, &atc.dec->ch_layout,
+				       atc.dec->sample_fmt, atc.dec->sample_rate, 0, NULL)) < 0 ||
+	    (ret = swr_init(atc.swr)) < 0)
+		return fail(ret);
+
+	atc.fifo = av_audio_fifo_alloc(atc.enc->sample_fmt, channels, atc.frame_size * 4);
+	if (!atc.fifo)
+		return fail(AVERROR(ENOMEM));
+
+	atc.next_pts = AV_NOPTS_VALUE;
+	audio_transcode_active = true;
+	return 0;
+}
+
+/* Resample one decoded frame into the FIFO (frame == NULL drains the
+ * resampler's internal delay). Returns samples written or a negative error. */
+int media_writer::audio_convert_frame(AVFrame *frame)
+{
+	int nb_in = frame ? frame->nb_samples : 0;
+	int max_out = swr_get_out_samples(atc.swr, nb_in);
+	uint8_t **out = NULL;
+	int ret;
+
+	if (max_out < 0)
+		return max_out;
+	if (max_out == 0)
+		return 0;
+	ret = av_samples_alloc_array_and_samples(&out, NULL, atc.enc->ch_layout.nb_channels,
+						 max_out, atc.enc->sample_fmt, 0);
+	if (ret < 0)
+		return ret;
+
+	ret = swr_convert(atc.swr, out, max_out,
+			  frame ? (const uint8_t **)frame->extended_data : NULL, nb_in);
+	if (ret > 0 && av_audio_fifo_write(atc.fifo, (void **)out, ret) < 0)
+		ret = AVERROR(ENOMEM);
+
+	av_freep(&out[0]);
+	av_freep(&out);
+	return ret;
+}
+
+int media_writer::audio_drain_decoder()
+{
+	int ret;
+	while ((ret = avcodec_receive_frame(atc.dec, atc.dec_frame)) >= 0) {
+		ret = audio_convert_frame(atc.dec_frame);
+		av_frame_unref(atc.dec_frame);
+		if (ret < 0)
+			return ret;
+	}
+	return (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) ? 0 : ret;
+}
+
+/* Receive every packet the encoder has ready and mux it */
+int media_writer::audio_drain_encoder()
+{
+	int ret;
+	while ((ret = avcodec_receive_packet(atc.enc, atc.pkt)) >= 0) {
+		if (!mux_encoded_audio_packet(atc.pkt))
+			return AVERROR(EIO);
+	}
+	return (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) ? 0 : ret;
+}
+
+/* Encode every complete frame sitting in the FIFO */
+int media_writer::audio_encode_fifo()
+{
+	int ret;
+	while (av_audio_fifo_size(atc.fifo) >= atc.frame_size) {
+		if ((ret = av_frame_make_writable(atc.enc_frame)) < 0)
+			return ret;
+		atc.enc_frame->nb_samples = atc.frame_size;
+		if (av_audio_fifo_read(atc.fifo, (void **)atc.enc_frame->extended_data, atc.frame_size) < atc.frame_size)
+			return AVERROR(EIO);
+		atc.enc_frame->pts = atc.next_pts;
+		atc.next_pts += atc.frame_size;
+
+		if ((ret = avcodec_send_frame(atc.enc, atc.enc_frame)) < 0 ||
+		    (ret = audio_drain_encoder()) < 0)
+			return ret;
+	}
+	return 0;
+}
+
+bool media_writer::audio_transcode_packet(const stream_packet &pkt)
+{
+	if (!out_ctx || !audio_st || !header_written)
+		return true;
+	/* An empty packet would be taken for end-of-stream by the decoder */
+	if (pkt.size == 0 || pkt.size > (unsigned)INT_MAX || !pkt.data())
+		return true;
+
+	int64_t ts = pkt.pts != AV_NOPTS_VALUE ? pkt.pts : pkt.dts;
+	if (atc.next_pts == AV_NOPTS_VALUE) {
+		/* Anchor the audio timeline to the first packet; video shares it */
+		atc.next_pts = av_rescale_q(ts != AV_NOPTS_VALUE ? ts : 0, AV_TIME_BASE_Q, atc.enc->time_base);
+	} else if (ts != AV_NOPTS_VALUE) {
+		/* Resync across a genuine gap in the source, otherwise advance
+		 * strictly by sample count so rounding never accumulates. */
+		int64_t expected = atc.next_pts + av_audio_fifo_size(atc.fifo);
+		int64_t expected_us = av_rescale_q(expected, atc.enc->time_base, AV_TIME_BASE_Q);
+		if (expected_us != AV_NOPTS_VALUE && ts > expected_us &&
+		    (uint64_t)ts - (uint64_t)expected_us > (uint64_t)(2 * AV_TIME_BASE)) {
+			time_t now = time(nullptr);
+			if (now - atc.last_gap_warning >= 30) {
+				bc_log(Warning, "Audio timestamp gap on stream %d, resynchronizing", audio_st->index);
+				atc.last_gap_warning = now;
+			}
+			int64_t resync_pts = av_rescale_q(ts, AV_TIME_BASE_Q, atc.enc->time_base);
+			if (resync_pts != AV_NOPTS_VALUE)
+				atc.next_pts = resync_pts - av_audio_fifo_size(atc.fifo);
+		}
+	}
+
+	AVPacket *ipkt = av_packet_alloc();
+	if (!ipkt)
+		return true;
+	if (av_new_packet(ipkt, pkt.size) < 0) {
+		av_packet_free(&ipkt);
+		return true;
+	}
+	memcpy(ipkt->data, pkt.data(), pkt.size);
+
+	int ret = avcodec_send_packet(atc.dec, ipkt);
+	av_packet_free(&ipkt);
+	if (ret >= 0)
+		ret = audio_drain_decoder();
+	if (ret >= 0)
+		ret = audio_encode_fifo();
+	if (ret >= 0)
+		audio_frames_fed = true;
+
+	if (ret < 0) {
+		/* Bad audio must never stop the video recording */
+		time_t now = time(nullptr);
+		if (now - atc.last_transcode_warning >= 30) {
+			char err[128];
+			av_strerror(ret, err, sizeof(err));
+			bc_log(Warning, "Audio transcode failed, dropping audio data: %s (%d)", err, ret);
+			atc.last_transcode_warning = now;
+		}
+	}
+	return true;
+}
+
+/* Mux one AAC packet. Timestamps are already on the sample clock, so the
+ * video-oriented timestamp adjustments in write_packet() must not run: the
+ * encoder priming packet legitimately has a negative pts/dts, which
+ * write_packet() would clamp to 0, and its fallback step assumes 1/30 s
+ * instead of frame_size samples. With avoid_negative_ts=+make_zero
+ * libavformat shifts the whole file timeline instead, which keeps audio and
+ * video in sync. */
+bool media_writer::mux_encoded_audio_packet(AVPacket *epkt)
+{
+	int64_t &last_dts = last_mux_dts[AVMEDIA_TYPE_AUDIO];
+
+	av_packet_rescale_ts(epkt, atc.enc->time_base, audio_st->time_base);
+	epkt->stream_index = audio_st->index;
+	if (epkt->dts == AV_NOPTS_VALUE)
+		epkt->dts = epkt->pts;
+
+	if (epkt->dts != AV_NOPTS_VALUE && last_dts != AV_NOPTS_VALUE && epkt->dts <= last_dts) {
+		int64_t step = epkt->duration > 0 ? epkt->duration :
+			av_rescale_q(atc.frame_size, atc.enc->time_base, audio_st->time_base);
+		if (step <= 0)
+			step = 1;
+		epkt->dts = last_dts + step;
+	}
+	if (epkt->pts == AV_NOPTS_VALUE || epkt->pts < epkt->dts)
+		epkt->pts = epkt->dts;
+
+	int64_t dts = epkt->dts;
+	int ret = av_interleaved_write_frame(out_ctx, epkt);
+	if (ret < 0) {
+		time_t now = time(nullptr);
+		if (now - atc.last_mux_error >= 30) {
+			bc_avlog(ret, "Error writing audio frame to recording");
+			atc.last_mux_error = now;
+		}
+		return false;
+	}
+	last_dts = dts;
+	return true;
+}
+
+/* Push everything still buffered in the audio chain through the encoder;
+ * runs before the trailer is written. */
+void media_writer::audio_transcode_flush()
+{
+	if (avcodec_send_packet(atc.dec, NULL) >= 0)
+		audio_drain_decoder();
+	while (audio_convert_frame(NULL) > 0)
+		;
+	if (audio_encode_fifo() < 0)
+		return;
+
+	int remaining = av_audio_fifo_size(atc.fifo);
+	if (remaining > 0 && av_frame_make_writable(atc.enc_frame) >= 0 &&
+	    av_audio_fifo_read(atc.fifo, (void **)atc.enc_frame->extended_data, remaining) == remaining) {
+		if (atc.enc->codec->capabilities &
+		    (AV_CODEC_CAP_SMALL_LAST_FRAME | AV_CODEC_CAP_VARIABLE_FRAME_SIZE)) {
+			atc.enc_frame->nb_samples = remaining;
+		} else {
+			av_samples_set_silence(atc.enc_frame->extended_data, remaining,
+				atc.frame_size - remaining, atc.enc->ch_layout.nb_channels,
+				atc.enc->sample_fmt);
+			atc.enc_frame->nb_samples = atc.frame_size;
+		}
+		atc.enc_frame->pts = atc.next_pts;
+		if (avcodec_send_frame(atc.enc, atc.enc_frame) >= 0)
+			audio_drain_encoder();
+	}
+
+	if (avcodec_send_frame(atc.enc, NULL) >= 0)
+		audio_drain_encoder();
+}
+
 void media_writer::close()
 {
+	/* The audio chain must be flushed while the muxer is still usable */
+	if (header_written && out_ctx && out_ctx->pb && audio_st &&
+	    audio_transcode_active && audio_frames_fed)
+		audio_transcode_flush();
+	audio_transcode_free();
+	header_written = false;
+
 	video_st = audio_st = NULL;
 	for (int i = 0; i < sizeof(last_mux_dts)/sizeof(last_mux_dts[0]); i++) {
 		last_mux_dts[i] = AV_NOPTS_VALUE;
@@ -578,18 +929,35 @@ int media_writer::open(const std::string &path, const stream_properties &propert
 	{
 		// Validate audio stream compatibility before creating it
 		if (is_audio_stream_compatible(properties.audio)) {
-			// Only create audio stream if it's compatible
-			AVStream *tmp_audio_st = avformat_new_stream(out_ctx, NULL);
-			if (!tmp_audio_st) {
-				bc_log(Warning, "Audio stream could not be created, recording video only");
+			bool transcode = audio_needs_transcode(properties.audio.codec_id);
+			if (transcode && audio_transcode_init(properties.audio) < 0) {
+				bc_log(Warning, "Audio transcoding is unavailable, recording video only");
 			} else {
-				// Apply the actual audio properties from the stream
-				properties.audio.apply(tmp_audio_st->codecpar);
-				bc_log(Info, "Audio stream configured: %s, %d Hz, %d channels", 
-					avcodec_get_name(properties.audio.codec_id),
-					properties.audio.sample_rate,
-					properties.audio.channels);
-				audio_st = tmp_audio_st;
+				// Only create audio stream if it's compatible
+				AVStream *tmp_audio_st = avformat_new_stream(out_ctx, NULL);
+				if (!tmp_audio_st) {
+					bc_log(Warning, "Audio stream could not be created, recording video only");
+					audio_transcode_free();
+				} else if (transcode) {
+					/* The muxer receives AAC, not the camera's codec */
+					if (avcodec_parameters_from_context(tmp_audio_st->codecpar, atc.enc) < 0) {
+						close();
+						return -1;
+					}
+					tmp_audio_st->time_base = atc.enc->time_base;
+					bc_log(Info, "Audio stream configured: %s transcoded to AAC, %d Hz, %d channels",
+						avcodec_get_name(properties.audio.codec_id),
+						atc.enc->sample_rate, atc.enc->ch_layout.nb_channels);
+					audio_st = tmp_audio_st;
+				} else {
+					// Apply the actual audio properties from the stream
+					properties.audio.apply(tmp_audio_st->codecpar);
+					bc_log(Info, "Audio stream configured: %s, %d Hz, %d channels", 
+						avcodec_get_name(properties.audio.codec_id),
+						properties.audio.sample_rate,
+						properties.audio.channels);
+					audio_st = tmp_audio_st;
+				}
 			}
 		} else {
 			bc_log(Info, "Audio stream discarded due to compatibility issues, recording video only");
@@ -617,6 +985,7 @@ int media_writer::open(const std::string &path, const stream_properties &propert
 	{
 		av_strerror(ret, error, sizeof(error));
 		if (audio_st) {
+			audio_transcode_free();
 			// Try again without audio
 			bc_log(Warning, "Audio stream initialization failed (muxer error), recording video only: %s (%d)", error, ret);
 			// Remove audio stream and try again
@@ -648,6 +1017,8 @@ int media_writer::open(const std::string &path, const stream_properties &propert
 		}
 	}
 
+	header_written = true;
+
 	// CRITICAL SAFETY CHECK: Validate stream initialization
 	if (!out_ctx || out_ctx->nb_streams == 0 || !out_ctx->streams[0]) {
 		bc_log(Error, "Stream validation failed after muxer initialization: out_ctx=%p, nb_streams=%d", 
@@ -674,6 +1045,7 @@ int media_writer::open(const std::string &path, const stream_properties &propert
 	if (audio_st && audio_st->index >= 0 && audio_st->index < out_ctx->nb_streams) {
 		if (out_ctx->streams[audio_st->index] != audio_st) {
 			bc_log(Warning, "Audio stream index mismatch after muxer initialization, recording video only");
+			audio_transcode_free();
 			audio_st = NULL;
 		}
 	}
